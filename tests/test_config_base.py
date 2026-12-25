@@ -55,6 +55,7 @@ from apprise.exception import AppriseImproperlyConfigured
 from apprise.plugins.email import NotifyEmail
 from apprise.plugins.slack import NotifySlack
 from apprise.utils.time import zoneinfo
+from apprise.utils.yaml import numbers_to_text
 
 logging.disable(logging.CRITICAL)
 
@@ -3393,3 +3394,190 @@ def test_config_group_cycles():
             assert service.tags == {"t9", "lone"}
         else:
             assert {"all", *names} <= service.tags
+
+
+@pytest.mark.parametrize(
+    "setting, expected",
+    [
+        ("to: 15555550100", ["15555550100"]),
+        ("targets: 15555550100", ["15555550100"]),
+        ("to: [15555550100, '15555550101']", ["15555550100", "15555550101"]),
+        (
+            "targets: [15555550100, '15555550101']",
+            ["15555550100", "15555550101"],
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "urls:\n  - {url}:\n      - {setting}\n",
+        "urls:\n  - {url}:\n      {setting}\n",
+        "urls:\n  - {url}:\n    {setting}\n",
+    ],
+)
+@pytest.mark.parametrize(
+    "url", ["d7sms://token@", "tgram://123456789:abcdefg_hijklmnop/"]
+)
+def test_config_yaml_unquoted_numbers(url, layout, setting, expected):
+    """YAML: phone numbers and chat ids work without quotes."""
+    services, _ = ConfigBase.config_parse_yaml(
+        layout.format(url=url, setting=setting)
+    )
+    assert len(services) == 1
+
+    # Every recipient made it into the URL
+    for target in expected:
+        assert target in services[0].url()
+
+
+def test_config_yaml_numbers_to_text():
+    """YAML: only whole numbers are turned into text."""
+    assert numbers_to_text(42) == "42"
+    assert numbers_to_text([42, ["a", 7]]) == ["42", ["a", "7"]]
+    for value in (True, False, None, 1.5, "text"):
+        assert numbers_to_text(value) is value
+
+
+def test_config_yaml_repeated_text():
+    """YAML: aliases can not repeat a long value thousands of times."""
+    url = "d7sms://token@"
+    for value in ("9" * 4000, f"'{'9' * 4000}'"):
+        config = (
+            f"urls:\n  - {url}:\n    - from: &a {value}\n"
+            f"    - to: [{', '.join(['*a'] * 20000)}]\n"
+        )
+        assert ConfigBase.config_parse_yaml(config) == ([], [])
+
+    # A long configuration without aliases still loads
+    config = "urls:\n  - json://localhost\n"
+    config += f"  - json://localhost/?+note={'x' * 1100000}\n"
+    services, _ = ConfigBase.config_parse_yaml(config)
+    assert len(services) == 2
+
+
+@pytest.mark.parametrize("name", ["to", "from", "unknown"])
+def test_config_yaml_oversized_number(name):
+    """YAML: a number too large to become text is refused."""
+    config = f"urls:\n  - d7sms://token@:\n    {name}: 0x{'f' * 5000}\n"
+    assert ConfigBase.config_parse_yaml(config) == ([], [])
+
+
+@pytest.mark.parametrize(
+    "header, entry",
+    [
+        # Global tags are copied to every service
+        ("tag: ['{shared}']\nurls:\n", "  - json://localhost\n"),
+        # Settings beside a URL are copied to every entry below it
+        (
+            "urls:\n  - to: ['{shared}']\n    d7sms://token@:\n",
+            "      - batch: no\n",
+        ),
+        # So is the URL itself; a long one is written as a "? key"
+        (
+            "urls:\n  - ? json://localhost/{shared}\n    :\n",
+            "      - tag: a\n",
+        ),
+    ],
+)
+def test_config_yaml_shared_text(header, entry):
+    """YAML: services can not share an excessive amount of text."""
+    shared = ",".join(f"1555{i:07}" for i in range(4000))
+
+    # A few services may share a long list
+    config = header.format(shared=shared) + entry * 3
+    services, _ = ConfigBase.config_parse_yaml(config)
+    assert len(services) == 3
+
+    # Thousands of them can not
+    config = header.format(shared=shared) + entry * 3000
+    assert ConfigBase.config_parse_yaml(config) == ([], [])
+
+    # Many services sharing a little is fine
+    config = header.format(shared="15555550100") + entry * 1000
+    services, _ = ConfigBase.config_parse_yaml(config)
+    assert len(services) == 1000
+
+
+def test_config_loaded_url_debug(caplog):
+    """The URL of a loaded service is shown when debugging."""
+    logging.disable(logging.NOTSET)
+    try:
+        for level, shown in ((logging.DEBUG, True), (logging.INFO, False)):
+            for parse, config in (
+                (ConfigBase.config_parse_text, "json://localhost"),
+                (ConfigBase.config_parse_yaml, "urls:\n  - json://localhost"),
+            ):
+                caplog.clear()
+                with caplog.at_level(level, logger="apprise"):
+                    assert len(parse(config)[0]) == 1
+
+                assert ("Loaded URL: json://localhost" in caplog.text) is shown
+
+    finally:
+        logging.disable(logging.CRITICAL)
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="Requires a Python with an integer digit limit",
+)
+@pytest.mark.parametrize("name", ["to", "from", "unknown"])
+def test_config_yaml_lowered_digit_limit(name):
+    """YAML: Python's own limit on the digits of a number is respected."""
+    config = f"urls:\n  - d7sms://token@:\n    {name}: 0x{'f' * 1000}\n"
+    limit = sys.get_int_max_str_digits()
+    try:
+        # The lowest limit Python allows
+        sys.set_int_max_str_digits(640)
+        assert ConfigBase.config_parse_yaml(config) == ([], [])
+
+        # No limit at all; ours still applies
+        sys.set_int_max_str_digits(0)
+        assert len(ConfigBase.config_parse_yaml(config)[0]) == 1
+        config = config.replace("f" * 1000, "f" * 5000)
+        assert ConfigBase.config_parse_yaml(config) == ([], [])
+
+    finally:
+        sys.set_int_max_str_digits(limit)
+
+
+def test_config_yaml_tag_and_tags_warning(caplog):
+    """YAML: the tag and tags warning never shows a password."""
+    logging.disable(logging.NOTSET)
+    try:
+        with caplog.at_level(logging.WARNING, logger="apprise"):
+            services, _ = ConfigBase.config_parse_yaml(
+                "urls:\n  - json://user:hunter2@localhost:\n"
+                "      tag: a\n      tags: b\n"
+            )
+        assert len(services) == 1
+        assert "URL #1: json:// contains both 'tag' and 'tags'" in caplog.text
+        assert "hunter2" not in caplog.text
+
+    finally:
+        logging.disable(logging.CRITICAL)
+
+
+def test_config_yaml_asset_numeric_key():
+    """YAML: an asset setting named with a number is ignored."""
+    services, _ = ConfigBase.config_parse_yaml(
+        "asset:\n  1: a\n  app_id: Test\nurls:\n  - json://localhost\n"
+    )
+    assert len(services) == 1
+    assert services[0].app_id == "Test"
+
+
+def test_config_text_invalid_line(caplog):
+    """TEXT: a mistyped line is reported without showing its password."""
+    logging.disable(logging.NOTSET)
+    try:
+        with caplog.at_level(logging.ERROR, logger="apprise"):
+            assert ConfigBase.config_parse_text(
+                "json://localhost\njunk json://user:hunter2@localhost"
+            ) == ([], [])
+        assert "on line 2." in caplog.text
+        assert "hunter2" not in caplog.text
+
+    finally:
+        logging.disable(logging.CRITICAL)

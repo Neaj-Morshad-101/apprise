@@ -34,6 +34,7 @@ template handling does not require a custom loader.
 """
 
 from collections.abc import Collection
+import sys
 from typing import Any, Optional
 
 from ..exception import AppriseInvalidData
@@ -61,12 +62,54 @@ YAML_EXPANDED_MAX = 100000
 # Maximum nesting allowed after YAML aliases are expanded.
 YAML_DEPTH_MAX = 20
 
+# Maximum characters allowed after YAML aliases are expanded.  A longer
+# configuration is still accepted when its aliases are not the reason.
+YAML_TEXT_MAX = 1000000
+
+# Maximum characters allowed once the text that services share (their URL,
+# the settings beside it and the global tags) is copied to each of them.
+YAML_SHARED_TEXT_MAX = 2000000
+
+# Most digits allowed in a whole number.  Python refuses to turn a longer one
+# into text, and can be told to refuse even shorter ones.
+YAML_INT_DIGITS_MAX = 4300
+
 # The tag PyYAML gives a ``<<`` merge key.
 MERGE_TAG = "tag:yaml.org,2002:merge"
 
 
-def expanded_size(value: Any) -> Optional[tuple[int, int]]:
-    """Return ``(values, depth)`` after aliases expand, or None for a loop.
+def text_size(value: Any) -> int:
+    """Return about how many characters ``value`` takes up as text.
+
+    - Lists and mappings count as 0; what they hold is measured on its own.
+    - AppriseInvalidData is raised for a number too large to become text.
+    """
+    if isinstance(value, (str, bytes)):
+        return len(value)
+
+    if not isinstance(value, int):
+        return 0
+
+    # Every bit is worth about 0.30103 of a digit.  Working it out this way
+    # is quick no matter how large the number is.
+    digits = value.bit_length() * 30103 // 100000 + 1
+
+    # Python's own limit, where it has one (0 turns it off)
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if digits > min(limit or YAML_INT_DIGITS_MAX, YAML_INT_DIGITS_MAX):
+        raise AppriseInvalidData(
+            "Apprise YAML configuration contains a number that is too large."
+        )
+
+    return digits
+
+
+def expanded_size(value: Any) -> Optional[tuple[int, int, int]]:
+    """Return ``(values, depth, text)`` after aliases expand.
+
+    - ``text`` is about how many characters the values and keys hold.
+    - None is returned for a loop.
+    - AppriseInvalidData is raised for a number too large to become text.
 
     Each container is measured once, and iterative traversal safely handles
     shared or deeply nested structures.
@@ -90,12 +133,17 @@ def expanded_size(value: Any) -> Optional[tuple[int, int]]:
             measures = [
                 sizes[id(child)]
                 if isinstance(child, (dict, list, tuple, set))
-                else (1, 0)
+                else (1, 0, text_size(child))
                 for child in children
             ]
+
+            # The names in a mapping are repeated by aliases too
+            keys = current if isinstance(current, dict) else ()
             sizes[marker] = (
-                1 + sum(size for size, _ in measures),
-                1 + max((depth for _, depth in measures), default=0),
+                1 + sum(size for size, _, _ in measures),
+                1 + max((depth for _, depth, _ in measures), default=0),
+                sum(text for _, _, text in measures)
+                + sum(text_size(key) for key in keys),
             )
             active.discard(marker)
             continue
@@ -112,7 +160,8 @@ def expanded_size(value: Any) -> Optional[tuple[int, int]]:
         pending.append((current, True))
         pending.extend((child, False) for child in children)
 
-    return sizes.get(id(value), (1, 0))
+    # Anything that is not a list or mapping was never measured above
+    return sizes.get(id(value)) or (1, 0, text_size(value))
 
 
 def merged_size(node: Any) -> Optional[int]:
@@ -234,6 +283,22 @@ def safe_load(content: str) -> Any:
     finally:
         # Release what the loader is holding.
         loader.dispose()
+
+
+def numbers_to_text(value: Any) -> Any:
+    """Return ``value`` with its whole numbers turned into text.
+
+    - Numbers inside of a list are turned into text too.
+    - Anything else, including True and False, is returned as is.
+    """
+    if isinstance(value, (list, tuple, set)):
+        return [numbers_to_text(entry) for entry in value]
+
+    return (
+        str(value)
+        if isinstance(value, int) and not isinstance(value, bool)
+        else value
+    )
 
 
 def template_references(value: Any) -> set[str]:

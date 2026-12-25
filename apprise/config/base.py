@@ -63,8 +63,11 @@ from ..utils.yaml import (
     YAML_DEPTH_MAX,
     YAML_EXPANDED_MAX,
     YAML_REAPPLY_SKIP,
+    YAML_SHARED_TEXT_MAX,
+    YAML_TEXT_MAX,
     dropped_template,
     expanded_size,
+    numbers_to_text,
     safe_load as yaml_safe_load,
     template_in_schema,
     template_references,
@@ -714,10 +717,11 @@ class ConfigBase(URLBase):
         for line, entry in enumerate(content, start=1):
             result = valid_line_re.match(entry.strip())
             if not result:
-                # Invalid syntax
+                # Invalid syntax; the line itself is not shown since it may
+                # hold a password
                 ConfigBase.logger.error(
                     "Invalid Apprise TEXT configuration format found "
-                    f"{entry} on line {line}."
+                    f"on line {line}."
                 )
 
                 # Assume this is a file we shouldn't be parsing. It's owner
@@ -845,11 +849,13 @@ class ConfigBase(URLBase):
                 # parsed URL information
                 plugin = N_MGR[results["schema"]](**results)
 
-                # Create log entry of loaded URL
-                ConfigBase.logger.debug(
-                    "Loaded URL: %s",
-                    plugin.url(privacy=results["asset"].secure_logging),
-                )
+                # Create log entry of loaded URL; building it takes a while
+                # when there are many recipients, so skip it when not shown
+                if ConfigBase.logger.isEnabledFor(logging.DEBUG):
+                    ConfigBase.logger.debug(
+                        "Loaded URL: %s",
+                        plugin.url(privacy=results["asset"].secure_logging),
+                    )
 
             except Exception as e:
                 # the arguments are invalid or can not be used.
@@ -912,9 +918,13 @@ class ConfigBase(URLBase):
             # repeats a key, matching Apprise's long-standing behavior.
             result = yaml_safe_load(content)
 
+            # Aliases (*name) let a few lines describe a huge, deep or looping
+            # structure; refuse those before anything walks through them
+            measured = expanded_size(result)
+
         except AppriseInvalidData as e:
-            # Merge keys (<<) that loop or copy too much.  The message
-            # already says which, so it is shown as is.
+            # Merge keys (<<) that loop or copy too much, or a number that is
+            # too large.  The message already says which, so it is shown as is.
             ConfigBase.logger.error("%s", e)
             return ([], [])
 
@@ -935,16 +945,13 @@ class ConfigBase(URLBase):
             ConfigBase.logger.debug(f"YAML Exception:{os.linesep}{e}")
             return ([], [])
 
-        # Aliases (*name) let a few lines describe a huge, deep or looping
-        # structure; refuse those before anything walks through them
-        measured = expanded_size(result)
         if measured is None:
             ConfigBase.logger.error(
                 "Looping structure found in Apprise YAML configuration."
             )
             return ([], [])
 
-        size, depth = measured
+        size, depth, text = measured
         if size > YAML_EXPANDED_MAX:
             ConfigBase.logger.error(
                 "Apprise YAML configuration expands to more than %d values"
@@ -958,6 +965,16 @@ class ConfigBase(URLBase):
                 "Apprise YAML configuration is nested more than %d levels"
                 " deep once its aliases are followed.",
                 YAML_DEPTH_MAX,
+            )
+            return ([], [])
+
+        # A configuration that is simply long is fine; one that aliases made
+        # long is not
+        if text > max(YAML_TEXT_MAX, len(content)):
+            ConfigBase.logger.error(
+                "Apprise YAML configuration expands to more than %d"
+                " characters once its aliases are followed.",
+                YAML_TEXT_MAX,
             )
             return ([], [])
 
@@ -1098,9 +1115,14 @@ class ConfigBase(URLBase):
                     # These validated settings were already applied above.
                     continue
 
-                if k.startswith("_") or k.endswith("_"):
+                if (
+                    not isinstance(k, str)
+                    or k.startswith("_")
+                    or k.endswith("_")
+                ):
                     # Entries are considered reserved if they start or end
-                    # with an underscore
+                    # with an underscore; a name that is not text (such as a
+                    # number) is never one of ours
                     ConfigBase.logger.warning(f'Ignored asset key "{k}".')
                     continue
 
@@ -1168,6 +1190,12 @@ class ConfigBase(URLBase):
         if tags and isinstance(tags, (list, tuple, str)):
             # Store any preset tags
             global_tags = set(parse_list(tags, cast=str))
+
+        # Every service gets its own copy of our global tags
+        global_text = sum(len(tag) for tag in global_tags)
+
+        # Track how much shared text all of our services copy
+        shared_text = 0
 
         #
         # groups root directive
@@ -1642,6 +1670,22 @@ class ConfigBase(URLBase):
                 )
                 continue
 
+            # Several entries below one URL each copy that URL and the settings
+            # beside it
+            entry_text = (
+                len(url_) + expanded_size(sibling_tokens)[2]
+                if len(results) > 1
+                else 0
+            )
+            shared_text += len(results) * (global_text + entry_text)
+            if shared_text > YAML_SHARED_TEXT_MAX:
+                ConfigBase.logger.error(
+                    "Apprise YAML configuration shares too much text between"
+                    " its services; more than %d characters in total.",
+                    YAML_SHARED_TEXT_MAX,
+                )
+                return ([], [])
+
             # Track our entries
             entry = 0
 
@@ -1680,9 +1724,9 @@ class ConfigBase(URLBase):
                     if yaml_tags:
                         ConfigBase.logger.warning(
                             (
-                                "URL #{}: {} contains both 'tag' and 'tags' "
-                                "keyword"
-                            ).format(no + 1, url)
+                                "URL #{}: {}:// contains both 'tag' and "
+                                "'tags' keyword"
+                            ).format(no + 1, results_["schema"])
                         )
                         del results_["tags"]
 
@@ -1843,11 +1887,13 @@ class ConfigBase(URLBase):
                 # parsed URL information
                 plugin = N_MGR[results["schema"]](**results)
 
-                # Create log entry of loaded URL
-                ConfigBase.logger.debug(
-                    "Loaded URL: %s",
-                    plugin.url(privacy=results["asset"].secure_logging),
-                )
+                # Create log entry of loaded URL; building it takes a while
+                # when there are many recipients, so skip it when not shown
+                if ConfigBase.logger.isEnabledFor(logging.DEBUG):
+                    ConfigBase.logger.debug(
+                        "Loaded URL: %s",
+                        plugin.url(privacy=results["asset"].secure_logging),
+                    )
 
             except Exception as e:
                 # the arguments are invalid or can not be used.
@@ -1966,6 +2012,10 @@ class ConfigBase(URLBase):
             map_to = entry.get("alias_of", entry.get("map_to", ""))
 
             if map_to == key:
+                if entry.get("type") == "list:string":
+                    # Recipients are text, even one YAML read as a number
+                    tokens[key] = numbers_to_text(tokens[key])
+
                 # We're already good as we are now
                 continue
 
@@ -2011,6 +2061,10 @@ class ConfigBase(URLBase):
                 r"^(choice:)?string", arg_type, re.IGNORECASE
             ) and not isinstance(value, str):
                 value = str(value)
+
+            elif arg_type == "list:string":
+                # Recipients are text, even one YAML read as a number
+                value = numbers_to_text(value)
 
             # Store the value under its constructor argument name.
             if isinstance(tokens.get(abs_map), list):

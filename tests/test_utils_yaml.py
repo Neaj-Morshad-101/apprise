@@ -34,6 +34,7 @@ from apprise.exception import AppriseInvalidData
 from apprise.utils.parse import QSD_FULL_MODE_KEYS
 from apprise.utils.template import TemplatePlaceholderMap, TemplateSchema
 from apprise.utils.yaml import (
+    YAML_INT_DIGITS_MAX,
     dropped_template,
     expanded_size,
     merged_size,
@@ -41,6 +42,7 @@ from apprise.utils.yaml import (
     template_in_schema,
     template_references,
     templated_tag,
+    text_size,
 )
 
 
@@ -201,22 +203,26 @@ def test_yaml_safe_load():
 
 def test_yaml_expanded_size():
     """Count expanded values and depth while rejecting loops."""
-    assert expanded_size("text") == (1, 0)
-    assert expanded_size(None) == (1, 0)
-    assert expanded_size([]) == (1, 1)
+    assert expanded_size("text") == (1, 0, 4)
+    assert expanded_size(None) == (1, 0, 0)
+    assert expanded_size([]) == (1, 1, 0)
     # Every list or mapping counts as one, plus whatever it holds
-    assert expanded_size({"a": ["b", "c"], "d": ("e",), "f": {"g"}}) == (8, 2)
+    assert expanded_size({"a": ["b", "c"], "d": ("e",), "f": {"g"}}) == (
+        8,
+        2,
+        7,
+    )
 
     # Each level repeats the one below it twice
     shared = ["x"]
     for _ in range(80):
         shared = [shared, shared]
 
-    assert expanded_size({"tag": shared}) == (3 * 2**80, 82)
+    assert expanded_size({"tag": shared}) == (3 * 2**80, 82, 2**80 + 3)
 
     # Siblings that share one list are not mistaken for a loop
     common = ["y"]
-    assert expanded_size([common, {"to": common}, [common]]) == (9, 3)
+    assert expanded_size([common, {"to": common}, [common]]) == (9, 3, 5)
 
     loop = []
     loop.append(loop)
@@ -225,3 +231,24 @@ def test_yaml_expanded_size():
     looping_map = {}
     looping_map["self"] = [looping_map]
     assert expanded_size(looping_map) is None
+
+
+def test_yaml_text_size():
+    """Measure the text a value takes up, and refuse oversized numbers."""
+    assert text_size("text") == 4
+    assert text_size(b"abc") == 3
+    for value in (None, 1.5, ["text"], {"a": "b"}):
+        assert text_size(value) == 0
+
+    # A number is close to its real length, and never shorter
+    for value in (0, 7, 15555550100, -15555550100, 10**4000):
+        digits = len(str(abs(value)))
+        assert digits <= text_size(value) <= digits + 1
+
+    with pytest.raises(AppriseInvalidData):
+        text_size(10**YAML_INT_DIGITS_MAX)
+
+    # Found inside of a list, or used as a name
+    for value in ([1 << 20000], {1 << 20000: "a"}):
+        with pytest.raises(AppriseInvalidData):
+            expanded_size(value)
